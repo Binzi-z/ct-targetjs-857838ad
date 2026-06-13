@@ -348,29 +348,31 @@ class TargetExecutor {
             
         } else if (TargetParser.isFetchTarget(key, newValue)) {
             TargetExecutor.assignSingleTarget(
-                targetValue, 
-                newValue, 
-                undefined, 
-                0, 
-                newCycles, 
+                targetValue,
+                newValue,
+                undefined,
+                0,
+                newCycles,
                 newInterval,
                 easing
             );
-                
-            getLoader().fetch(tmodel, newValue);
 
-        } else if (TargetParser.isFetchImageTarget(key, newValue)) {            
+            const fetchMode = tmodel.targets[key]?.fetchMode;
+            getLoader().fetch(tmodel, newValue, undefined, undefined, fetchMode);
+
+        } else if (TargetParser.isFetchImageTarget(key, newValue)) {
             TargetExecutor.assignSingleTarget(
-                targetValue, 
-                newValue, 
-                undefined, 
-                0, 
-                newCycles, 
+                targetValue,
+                newValue,
+                undefined,
+                0,
+                newCycles,
                 newInterval,
                 easing
-            ); 
-    
-            getLoader().fetchImage(tmodel, newValue);
+            );
+
+            const fetchMode = tmodel.targets[key]?.fetchMode;
+            getLoader().fetchImage(tmodel, newValue, undefined, fetchMode);
     
         } else if (TargetParser.isListTarget(newValue)) {
             TargetExecutor.assignListTarget(tmodel, key, targetValue, newValue.list, newValue.list[0], newSteps, newInterval, easing, newCycles);

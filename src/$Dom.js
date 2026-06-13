@@ -622,6 +622,8 @@ class $Dom {
             xhr.open(query.type, query.url, true);
             xhr.send();
         }
+
+        return xhr;
     }
 }
 

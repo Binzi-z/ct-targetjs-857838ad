@@ -1,6 +1,6 @@
 import { $Dom } from "./$Dom.js";
 import { TUtil } from "./TUtil.js";
-import { getRunScheduler } from "./App.js";
+import { getRunScheduler, getAnimationManager } from "./App.js";
 import { TargetUtil } from "./TargetUtil.js";
 
 /**
@@ -13,17 +13,89 @@ class LoadingManager {
         this.tmodelKeyMap = {};
         this.fetchingAPIMap = {};
         this.fetchingImageMap = {};
-            
+
         this.fetchSeq = 0;
 
+        this.fetchEpochMap = {};
+        this.inflightDedupMap = {};
     }
 
     clear() {
         this.tmodelKeyMap = {};
         this.fetchingAPIMap = {};
         this.fetchingImageMap = {};
-        
+
         this.fetchSeq = 0;
+
+        this.fetchEpochMap = {};
+        this.inflightDedupMap = {};
+    }
+
+    supersedePreviousFetches(tmodelKey, tmodel, targetName, mode = 'skip') {
+        if (mode === 'parallel') {
+            return;
+        }
+
+        if (mode === 'wait') {
+            for (const [, fetchStatus] of Object.entries(this.fetchingAPIMap)) {
+                if (fetchStatus.tmodelKey === tmodelKey) {
+                    fetchStatus.pendingSupersede = true;
+                    fetchStatus.supersedeCallback = () => {
+                        const animManager = getAnimationManager();
+                        if (animManager && typeof animManager.pauseTModel === 'function') {
+                            animManager.pauseTModel(tmodel);
+                        }
+                    };
+                }
+            }
+            return;
+        }
+
+        // mode === 'skip': abort all in-flight fetches for this tmodelKey
+        for (const [fetchId, fetchStatus] of Object.entries(this.fetchingAPIMap)) {
+            if (fetchStatus.tmodelKey === tmodelKey) {
+                if (fetchStatus.xhr && fetchStatus.xhr.readyState !== 4) {
+                    fetchStatus.xhr.abort();
+                }
+                if (fetchStatus.dedupKey && this.inflightDedupMap[fetchStatus.dedupKey] === fetchId) {
+                    delete this.inflightDedupMap[fetchStatus.dedupKey];
+                }
+                delete this.fetchingAPIMap[fetchId];
+            }
+        }
+
+        const tmodelEntry = this.tmodelKeyMap[tmodelKey];
+        if (tmodelEntry) {
+            const loadTargetName = TUtil.getLoadTargetName(targetName);
+            const previousResults = tmodel.val(loadTargetName);
+            if (Array.isArray(previousResults)) {
+                let lastDefined = -1;
+                for (let i = 0; i < previousResults.length; i++) {
+                    if (TUtil.isDefined(previousResults[i])) {
+                        lastDefined = i;
+                    }
+                }
+                const trimmed = previousResults.slice(0, lastDefined + 1);
+                tmodel.val(loadTargetName, trimmed);
+                tmodelEntry.entryCount = trimmed.length;
+                tmodelEntry.resultCount = trimmed.length;
+            } else {
+                tmodelEntry.entryCount = 0;
+                tmodelEntry.resultCount = 0;
+            }
+            tmodelEntry.fetchMap = {};
+            tmodelEntry.errorCount = 0;
+
+            if (tmodel.getTargetStatus(targetName) === 'fetching') {
+                tmodel.setTargetStatus(targetName, 'active');
+            }
+        }
+
+        if (TargetUtil.isTargetTreeComplete(tmodel, targetName) !== true) {
+            TargetUtil.resetTargetChildState(tmodel, new Set());
+        }
+
+        getRunScheduler().schedule(0, `supersede_${tmodelKey}`);
     }
 
     fetchCommon(fetchId, cacheId, tmodel, fetchMap, fetchFn) {
@@ -55,33 +127,79 @@ class LoadingManager {
         return fetchId;
     }
 
-    fetch(tmodel, urlOrConfig, query, cacheId) {
+    fetch(tmodel, urlOrConfig, query, cacheId, fetchMode) {
         if (urlOrConfig && typeof urlOrConfig === 'object' && !Array.isArray(urlOrConfig)) {
-            const {url, cacheId: cfgCacheId, ...cfgQuery} = urlOrConfig;
-            this.fetchOne(tmodel, url, cfgQuery, cfgCacheId ?? cacheId);
+            const {url, cacheId: cfgCacheId, fetchMode: cfgMode, ...cfgQuery} = urlOrConfig;
+            this.fetchOne(tmodel, url, cfgQuery, cfgCacheId ?? cacheId, cfgMode ?? fetchMode);
             return;
         }
 
         const urls = Array.isArray(urlOrConfig) ? urlOrConfig : [urlOrConfig];
         urls.forEach(singleUrl => {
-            this.fetchOne(tmodel, singleUrl, query, cacheId);
+            this.fetchOne(tmodel, singleUrl, query, cacheId, fetchMode);
         });
     }
 
-    fetchOne(tmodel, url, query, cacheId) {
+    fetchOne(tmodel, url, query, cacheId, fetchMode) {
+        const targetName = tmodel.key;
+        const tmodelKey = this.getTModelKey(tmodel, targetName);
+        const dedupKey = this.getFetchDedupKey(tmodel, url, query, targetName);
+
+        const existingFetchId = this.inflightDedupMap[dedupKey];
+        if (existingFetchId && this.fetchingAPIMap[existingFetchId]) {
+            const existing = this.fetchingAPIMap[existingFetchId];
+            if (!existing.targets.some(t => t.tmodel === tmodel && t.targetName === targetName)) {
+                existing.targets.push({ tmodel, targetName });
+            }
+            this.addToTModelKeyMap(tmodel, targetName, existingFetchId, cacheId);
+            return existingFetchId;
+        }
+
+        this.fetchEpochMap[tmodelKey] = (this.fetchEpochMap[tmodelKey] ?? 0) + 1;
+        const currentEpoch = this.fetchEpochMap[tmodelKey];
+
+        this.supersedePreviousFetches(tmodelKey, tmodel, targetName, fetchMode);
+
         const fetchId = this.getFetchKey(tmodel, url, query);
+        this.inflightDedupMap[dedupKey] = fetchId;
+
         this.fetchCommon(fetchId, cacheId, tmodel, this.fetchingAPIMap, () => {
-            this.ajaxAPI(url, query, this.fetchingAPIMap[fetchId]);
+            const xhr = this.ajaxAPI(url, query, this.fetchingAPIMap[fetchId]);
+            if (this.fetchingAPIMap[fetchId]) {
+                this.fetchingAPIMap[fetchId].xhr = xhr;
+                this.fetchingAPIMap[fetchId].epoch = currentEpoch;
+                this.fetchingAPIMap[fetchId].tmodelKey = tmodelKey;
+                this.fetchingAPIMap[fetchId].dedupKey = dedupKey;
+                this.fetchingAPIMap[fetchId].fetchMode = fetchMode || 'skip';
+            }
         });
     }
 
-    fetchImage(tmodel, url, cacheId) {
+    fetchImage(tmodel, url, cacheId, fetchMode) {
         const urls = Array.isArray(url) ? url : [url];
 
         urls.forEach(singleUrl => {
+            const targetName = tmodel.key;
+            const tmodelKey = this.getTModelKey(tmodel, targetName);
+
+            this.fetchEpochMap[tmodelKey] = (this.fetchEpochMap[tmodelKey] ?? 0) + 1;
+            const currentEpoch = this.fetchEpochMap[tmodelKey];
+
+            if (!fetchMode || fetchMode === 'skip') {
+                for (const [imgFetchId, fetchStatus] of Object.entries(this.fetchingImageMap)) {
+                    if (fetchStatus.tmodelKey === tmodelKey) {
+                        delete this.fetchingImageMap[imgFetchId];
+                    }
+                }
+            }
+
             const fetchId = this.getFetchKey(tmodel, singleUrl);
             this.fetchCommon(fetchId, cacheId, tmodel, this.fetchingImageMap, () => {
                 this.loadImage(singleUrl, this.fetchingImageMap[fetchId]);
+                if (this.fetchingImageMap[fetchId]) {
+                    this.fetchingImageMap[fetchId].epoch = currentEpoch;
+                    this.fetchingImageMap[fetchId].tmodelKey = tmodelKey;
+                }
             });
         });
     }
@@ -96,6 +214,13 @@ class LoadingManager {
     
     getTModelKey(tmodel, targetName) {
         return `${document.URL}_${tmodel.oid}_${targetName}`;
+    }
+
+    getFetchDedupKey(tmodel, url, query, targetName) {
+        const base = query
+            ? `${tmodel.oid}_${url}_${targetName}_${JSON.stringify(query)}`
+            : `${tmodel.oid}_${url}_${targetName}`;
+        return base;
     }
 
     addToTModelKeyMap(tmodel, targetName, fetchId, cacheId) {
@@ -229,7 +354,7 @@ class LoadingManager {
 
     handleSuccess(fetchStatus, result) {
         const fetchTime = TUtil.now();
-        const { fetchId, cacheId, startTime, targets, fetchMap } = fetchStatus;
+        const { fetchId, cacheId, startTime, targets, fetchMap, epoch, tmodelKey } = fetchStatus;
         const res = {
             fetchingPeriod: fetchTime - startTime,
             success: true,
@@ -243,6 +368,16 @@ class LoadingManager {
 
             if (!tmodelEntry || !tmodelEntry.fetchMap[fetchId]) {
                 return;
+            }
+
+            if (epoch !== undefined && tmodelKey !== undefined) {
+                const currentEpoch = this.fetchEpochMap[tmodelKey];
+                if (currentEpoch !== undefined && epoch < currentEpoch) {
+                    if (fetchStatus.pendingSupersede && fetchStatus.supersedeCallback) {
+                        fetchStatus.supersedeCallback();
+                    }
+                    return;
+                }
             }
 
             const fetchEntry = tmodelEntry.fetchMap[fetchId];
@@ -261,10 +396,14 @@ class LoadingManager {
             tmodel.val(targetName, res.result);
 
             const newStatus = this.calculateTargetStatus(tmodel, targetName);
-            tmodel.setTargetStatus(targetName, newStatus);  
+            tmodel.setTargetStatus(targetName, newStatus);
             tmodel.setLastUpdate(targetName);
             TargetUtil.shouldActivateNextTarget(tmodel, targetName);
         });
+
+        if (fetchStatus.dedupKey && this.inflightDedupMap[fetchStatus.dedupKey] === fetchId) {
+            delete this.inflightDedupMap[fetchStatus.dedupKey];
+        }
 
         delete fetchMap[fetchId];
 
@@ -276,7 +415,7 @@ class LoadingManager {
 
     handleError(fetchStatus, error) {
         const fetchTime = TUtil.now();
-        const { fetchId, cacheId, startTime, targets, fetchMap } = fetchStatus;
+        const { fetchId, cacheId, startTime, targets, fetchMap, epoch, tmodelKey } = fetchStatus;
 
         targets.forEach(({ tmodel, targetName }) => {
             const key = this.getTModelKey(tmodel, targetName);
@@ -285,6 +424,16 @@ class LoadingManager {
 
             if (!tmodelEntry || !tmodelEntry.fetchMap[fetchId]) {
                 return;
+            }
+
+            if (epoch !== undefined && tmodelKey !== undefined) {
+                const currentEpoch = this.fetchEpochMap[tmodelKey];
+                if (currentEpoch !== undefined && epoch < currentEpoch) {
+                    if (fetchStatus.pendingSupersede && fetchStatus.supersedeCallback) {
+                        fetchStatus.supersedeCallback();
+                    }
+                    return;
+                }
             }
 
             const fetchEntry = tmodelEntry.fetchMap[fetchId];
@@ -312,10 +461,14 @@ class LoadingManager {
             this.callOnErrorHandler(tmodel, targetName);
 
             const newStatus = this.calculateTargetStatus(tmodel, targetName);
-            tmodel.setTargetStatus(targetName, newStatus);  
+            tmodel.setTargetStatus(targetName, newStatus);
             tmodel.setLastUpdate(targetName);
             TargetUtil.shouldActivateNextTarget(tmodel, targetName);
         });
+
+        if (fetchStatus.dedupKey && this.inflightDedupMap[fetchStatus.dedupKey] === fetchId) {
+            delete this.inflightDedupMap[fetchStatus.dedupKey];
+        }
 
         delete fetchMap[fetchId];
 
@@ -365,8 +518,7 @@ class LoadingManager {
 
         const isPlainObj = q => q && typeof q === "object" && !Array.isArray(q);
         if (!isPlainObj(query)) {
-            $Dom.ajax({...defaults, data: query});
-            return;
+            return $Dom.ajax({...defaults, data: query});
         }
 
         const OPTION_KEYS = new Set([
@@ -399,7 +551,7 @@ class LoadingManager {
             final.data = dataBag;
         }
 
-        $Dom.ajax(final);
+        return $Dom.ajax(final);
     }
 
     loadImage(src, fetchStatus) {
