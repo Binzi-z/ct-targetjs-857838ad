@@ -26,9 +26,9 @@ class LoadingManager {
         this.fetchSeq = 0;
     }
 
-    fetchCommon(fetchId, cacheId, tmodel, fetchMap, fetchFn) {
+    fetchCommon(fetchId, cacheId, tmodel, fetchMap, fetchFn, latestOnly) {
         TargetUtil.markFetchAction(tmodel);
-        
+
         if (!this.isFetched(cacheId)) {
             if (!fetchMap[fetchId]) {
                 fetchMap[fetchId] = {
@@ -50,15 +50,15 @@ class LoadingManager {
             };
         }
 
-        this.addToTModelKeyMap(tmodel, tmodel.key, fetchId, cacheId);
+        this.addToTModelKeyMap(tmodel, tmodel.key, fetchId, cacheId, latestOnly);
 
         return fetchId;
     }
 
     fetch(tmodel, urlOrConfig, query, cacheId) {
         if (urlOrConfig && typeof urlOrConfig === 'object' && !Array.isArray(urlOrConfig)) {
-            const {url, cacheId: cfgCacheId, ...cfgQuery} = urlOrConfig;
-            this.fetchOne(tmodel, url, cfgQuery, cfgCacheId ?? cacheId);
+            const {url, cacheId: cfgCacheId, latestOnly, ...cfgQuery} = urlOrConfig;
+            this.fetchOne(tmodel, url, cfgQuery, cfgCacheId ?? cacheId, latestOnly);
             return;
         }
 
@@ -68,11 +68,11 @@ class LoadingManager {
         });
     }
 
-    fetchOne(tmodel, url, query, cacheId) {
+    fetchOne(tmodel, url, query, cacheId, latestOnly) {
         const fetchId = this.getFetchKey(tmodel, url, query);
         this.fetchCommon(fetchId, cacheId, tmodel, this.fetchingAPIMap, () => {
             this.ajaxAPI(url, query, this.fetchingAPIMap[fetchId]);
-        });
+        }, latestOnly);
     }
 
     fetchImage(tmodel, url, cacheId) {
@@ -98,14 +98,20 @@ class LoadingManager {
         return `${document.URL}_${tmodel.oid}_${targetName}`;
     }
 
-    addToTModelKeyMap(tmodel, targetName, fetchId, cacheId) {
+    addToTModelKeyMap(tmodel, targetName, fetchId, cacheId, latestOnly) {
         const key = this.getTModelKey(tmodel, targetName);
         const loadTargetName = TUtil.getLoadTargetName(targetName);
+
+        // latestOnly: invalidate all prior in-flight fetches for this target so that
+        // their handleSuccess/handleError calls hit the fetchMap guard and return early.
+        if (latestOnly && this.tmodelKeyMap[key]) {
+            delete this.tmodelKeyMap[key];
+        }
 
         const loadingComplete = this.isLoadingComplete(tmodel, targetName);
 
         if (loadingComplete || !this.tmodelKeyMap[key] || !tmodel.val(loadTargetName)) {
-            this.tmodelKeyMap[key] ??= { fetchMap: {}, entryCount: 0, resultCount: 0, errorCount: 0, activeIndex: 0, accessIndex: 0 };     
+            this.tmodelKeyMap[key] ??= { fetchMap: {}, entryCount: 0, resultCount: 0, errorCount: 0, activeIndex: 0, accessIndex: 0 };
             tmodel.val(loadTargetName, []);
         }
 
