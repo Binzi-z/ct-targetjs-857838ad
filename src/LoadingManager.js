@@ -102,11 +102,20 @@ class LoadingManager {
         const key = this.getTModelKey(tmodel, targetName);
         const loadTargetName = TUtil.getLoadTargetName(targetName);
 
-        const loadingComplete = this.isLoadingComplete(tmodel, targetName);
-
-        if (loadingComplete || !this.tmodelKeyMap[key] || !tmodel.val(loadTargetName)) {
-            this.tmodelKeyMap[key] ??= { fetchMap: {}, entryCount: 0, resultCount: 0, errorCount: 0, activeIndex: 0, accessIndex: 0 };     
+        if (this.isLatestFetch(tmodel, targetName)) {
+            // take-latest mode: the newest request supersedes any in-flight ones.
+            // Replacing the entry with a fresh fetchMap makes every older fetchId
+            // unknown, so its later completion no-ops in handleSuccess/handleError.
+            this.supersedePreviousFetches(tmodel, key);
+            this.tmodelKeyMap[key] = { fetchMap: {}, entryCount: 0, resultCount: 0, errorCount: 0, activeIndex: 0, accessIndex: 0, latest: true };
             tmodel.val(loadTargetName, []);
+        } else {
+            const loadingComplete = this.isLoadingComplete(tmodel, targetName);
+
+            if (loadingComplete || !this.tmodelKeyMap[key] || !tmodel.val(loadTargetName)) {
+                this.tmodelKeyMap[key] ??= { fetchMap: {}, entryCount: 0, resultCount: 0, errorCount: 0, activeIndex: 0, accessIndex: 0 };
+                tmodel.val(loadTargetName, []);
+            }
         }
 
         if (!this.tmodelKeyMap[key].fetchMap[fetchId]) {
@@ -123,6 +132,22 @@ class LoadingManager {
             this.fetchingAPIMap[fetchId].startTime = TUtil.now();
             this.handleSuccess(this.fetchingAPIMap[fetchId], this.cacheMap[cacheId].result);
         }
+    }
+
+    isLatestFetch(tmodel, targetName) {
+        return !!tmodel.targets?.[targetName]?.latest;
+    }
+
+    supersedePreviousFetches(tmodel, key) {
+        const entry = this.tmodelKeyMap[key];
+        if (!entry || !entry.fetchMap) {
+            return;
+        }
+
+        Object.keys(entry.fetchMap).forEach(staleFetchId => {
+            delete this.fetchingAPIMap[staleFetchId];
+            delete this.fetchingImageMap[staleFetchId];
+        });
     }
 
     removeFromTModelKeyMap(tmodel, targetName) {
@@ -236,6 +261,8 @@ class LoadingManager {
             result
         };
 
+        let processed = false;
+
         targets.forEach(({ tmodel, targetName }) => {
             const key = this.getTModelKey(tmodel, targetName);
             const tmodelEntry = this.tmodelKeyMap[key];
@@ -244,6 +271,8 @@ class LoadingManager {
             if (!tmodelEntry || !tmodelEntry.fetchMap[fetchId]) {
                 return;
             }
+
+            processed = true;
 
             const fetchEntry = tmodelEntry.fetchMap[fetchId];
 
@@ -271,12 +300,17 @@ class LoadingManager {
         if (cacheId) {
             this.cacheMap[cacheId] = res;
         }
-        getRunScheduler().schedule(0, `api_success_${fetchId}`);
+
+        if (processed) {
+            getRunScheduler().schedule(0, `api_success_${fetchId}`);
+        }
     }
 
     handleError(fetchStatus, error) {
         const fetchTime = TUtil.now();
         const { fetchId, cacheId, startTime, targets, fetchMap } = fetchStatus;
+
+        let processed = false;
 
         targets.forEach(({ tmodel, targetName }) => {
             const key = this.getTModelKey(tmodel, targetName);
@@ -286,6 +320,8 @@ class LoadingManager {
             if (!tmodelEntry || !tmodelEntry.fetchMap[fetchId]) {
                 return;
             }
+
+            processed = true;
 
             const fetchEntry = tmodelEntry.fetchMap[fetchId];
 
@@ -323,7 +359,9 @@ class LoadingManager {
             delete this.cacheMap[cacheId];
         }
 
-        getRunScheduler().schedule(0, `api_error_${fetchId}`);
+        if (processed) {
+            getRunScheduler().schedule(0, `api_error_${fetchId}`);
+        }
     }
 
     callOnSuccessHandler(tmodel, targetName, res) {
