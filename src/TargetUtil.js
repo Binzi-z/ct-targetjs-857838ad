@@ -1,0 +1,870 @@
+import { App, getLoader, getLocationManager, getManager } from "./App.js";
+import { TUtil } from "./TUtil.js";
+import { TargetData } from "./TargetData.js";
+
+/**
+ * It provides helper functions for target management, such as deriving the values for steps, intervals, and cycles from targets.
+ */
+class TargetUtil {
+
+    static emptyValue() {
+        return {
+            value: undefined,
+            actual: undefined,
+            step: 0,
+            steps: 0,
+            cycle: 0,
+            valuePointer: 0,
+            cycles: 1,
+            interval: 0,
+            initialValue: undefined,
+            scheduleTimeStamp: undefined,
+            lastUpdate: 0,
+            updateCount: 0,
+            completeCount: 0,
+            completeTime: 0,
+            executionCount: 0,
+            status: '',
+            executionFlag: false,
+            isImperative: false,
+            originalTargetName: undefined,
+            easing: undefined,
+            creationTime: TUtil.now()
+        };
+    }
+            
+    static getTargetName(name) {
+        if (!name) {
+            return;
+        }
+        let start = name.startsWith('_') ? 1 : 0;
+        let end = name.length;
+        while (end > start && name[end - 1] === '$') {
+            end--;
+        }
+        if (name[end - 1] === '+') {
+            end--;
+        }
+        return name.slice(start, end);
+    }
+    
+    static bindTarget(tmodel, key, prevKey, nextKey, keyIndex) {
+        let target = tmodel.targets[key];
+                        
+        const getPrevValue = () => {
+            if (prevKey) { 
+                if (getLoader().isLoading(tmodel, prevKey)) {
+                    return getLoader().getLoadingItemValue(tmodel, prevKey, key);
+                } else {
+                    return tmodel.targetValues[prevKey] ? tmodel.targetValues[prevKey].actual : tmodel.val(prevKey);
+                }
+            }
+        };
+        
+        let lastPrevUpdateTime = prevKey !== undefined ? tmodel.getLastUpdate(prevKey) : undefined;
+
+        const getPrevUpdateTime = () => prevKey !== undefined ? tmodel.getLastUpdate(prevKey) : undefined;
+
+        const isPrevTargetUpdated = () => {
+            const currentPrevUpdateTime = getPrevUpdateTime();
+            if (lastPrevUpdateTime === undefined && currentPrevUpdateTime === undefined) {
+                return false;
+            }
+            if (lastPrevUpdateTime === undefined && currentPrevUpdateTime !== undefined) {
+                return true;
+            }
+            return currentPrevUpdateTime !== lastPrevUpdateTime;
+        };
+                
+        target.originalTargetName = TargetUtil.currentTargetName;
+        target.originalTModel = TargetUtil.currentTModel;
+                
+        const cleanKey = key.startsWith('_') ? key.slice(1) : key;
+        
+        const doesNextTargetUsePrevValue = nextKey && nextKey.endsWith('$') ? true : false;
+        
+        if (!target.activateNextTarget) {
+            let nextTarget;
+            if (doesNextTargetUsePrevValue) {
+                nextTarget = nextKey;
+            } else {
+                const names = tmodel.originalTargetNames;
+                for (let i = keyIndex + 1; i < names.length; i++) {
+                    const name = names[i];
+                    if (name.endsWith("$$")) {
+                        nextTarget = name;
+                        break;
+                    }
+                }            
+            }
+            if (nextTarget) {
+                target.activateNextTarget = nextTarget;
+            }
+        }
+        
+        Object.keys(target).forEach(method => {
+            const originalMethod = target[method];
+            const shouldWrap = method === 'value' || (typeof originalMethod === 'function' && TargetData.isLifeCycleMethod(method));
+
+            if (shouldWrap) {
+                if (originalMethod.__isBoundTargetMethod) {
+                    return;
+                }
+                
+                const wrappedMethod = function() {
+                    if (!TargetData.lifecycleCoreSet.has(method)) {
+                        TargetUtil.currentTargetName = key;
+                        TargetUtil.currentTModel = tmodel;
+                    }                 
+
+                    this.key = cleanKey;
+                    this.value = this.val(cleanKey);
+                    this.prevTargetValue = getPrevValue(); 
+                    this.isPrevTargetUpdated = isPrevTargetUpdated;
+                    const result = typeof originalMethod === 'function'
+                        ? originalMethod.apply(this, arguments)
+                        : originalMethod;
+                    lastPrevUpdateTime = getPrevUpdateTime() ?? lastPrevUpdateTime;
+                    return result;
+                };
+
+                wrappedMethod.__isBoundTargetMethod = true;
+
+                target[method] = wrappedMethod;
+            }
+        });
+    }
+    
+    static shouldActivateNextTarget(tmodel, key, levelUp = 0, sideStep = 0, isImperative = false, mode = "complete") {
+        if (levelUp > 4 || !tmodel) {
+            return;
+        }
+
+        const isUpdateMode = mode === "update";
+        const isCompleteMode = !isUpdateMode;
+
+        if (tmodel.isTargetImperative(key)) {
+            const {originalTModel, originalTargetName} = tmodel.targetValues[key];
+
+            TargetUtil.shouldActivateNextTarget(originalTModel, originalTargetName, levelUp + 1, sideStep, true, "update");
+
+            if (isCompleteMode) {
+                TargetUtil.cleanupTarget(tmodel, key);
+
+                if (TargetUtil.isTargetFullyCompleted(tmodel, key)) {
+                    TargetUtil.shouldActivateNextTarget(originalTModel, originalTargetName, levelUp + 1, sideStep, true, "complete");
+                }
+            }
+            return;
+        }
+
+        const target = tmodel.targets[key];
+        const targetValue = tmodel.targetValues[key];
+        if (!target || !targetValue) {
+            return;
+        }
+
+        const nextTarget = target.activateNextTarget;
+        const isEndTrigger = nextTarget?.endsWith('$$') ?? false;
+        const fetchAction = target.fetchAction;
+
+        if (isUpdateMode && isEndTrigger) {
+            return;
+        }
+
+        let nextTargetActivated = false;
+        let canActivate = false;
+          
+        if (nextTarget) {
+
+            if (isEndTrigger) {
+                const triggeredByCompleteCount = tmodel.targetValues[nextTarget]?.triggeredByCompleteCount ?? 0;
+                if (targetValue.completeCount > triggeredByCompleteCount) {
+                    canActivate = true;
+                }
+            } else {
+                const nextTargetUpdateCount = targetValue.nextTargetUpdateCount ?? 0;
+                canActivate = targetValue.updateCount > nextTargetUpdateCount;
+            }
+
+            if ((!isEndTrigger && sideStep === 0 && (canActivate || isImperative)) ||
+                (isEndTrigger && canActivate)) {
+
+                const prevOk = isEndTrigger ? TargetUtil.arePreviousTargetsComplete(tmodel, nextTarget) : false;
+                
+                if (fetchAction) {
+                    if (isEndTrigger) {
+                        if (prevOk === true) {  
+                            TargetUtil.activateTargetOnce(tmodel, nextTarget);
+                            nextTargetActivated = true;
+                            TargetUtil.clearPendingTargetsForNextTarget(tmodel, nextTarget);
+                            tmodel.targetValues[nextTarget].triggeredByCompleteCount = targetValue.completeCount;
+                        } else {
+                            TargetUtil.markPendingTargets(tmodel, key);
+                        }
+                    } else {
+                        while (getLoader().isNextLoadingItemSuccessful(tmodel, key)) {   
+                            if (tmodel.activatedTargets.indexOf(nextTarget) >= 0) {
+                                tmodel.activatedTargets.push(nextTarget);                            
+                            } else {
+                                TargetUtil.activateTarget(tmodel, nextTarget);
+                            }
+                            getLoader().nextActiveItem(tmodel, key);
+                            nextTargetActivated = true;                              
+                        }
+                    }
+                } else if (isEndTrigger) {                     
+                    if (prevOk === true)  {
+                        tmodel.removeFromActiveTargets(nextTarget);
+                        TargetUtil.activateTarget(tmodel, nextTarget);
+                        nextTargetActivated = true;
+                        TargetUtil.clearPendingTargetsForNextTarget(tmodel, nextTarget);
+                        tmodel.targetValues[nextTarget].triggeredByCompleteCount = targetValue.completeCount;
+                    } else {
+                        TargetUtil.markPendingTargets(tmodel, key);
+                    }
+                } else if (!isEndTrigger) {
+                    if (tmodel.activatedTargets.indexOf(nextTarget) >= 0 && !tmodel.isTargetUpdating(key)) {
+                        tmodel.activatedTargets.push(nextTarget);
+                    } else {
+                        TargetUtil.activateTarget(tmodel, nextTarget);
+                        nextTargetActivated = true;
+                    }             
+                }
+            } else if (isCompleteMode && tmodel.isTargetDone(nextTarget)) {
+                TargetUtil.cleanupTarget(tmodel, nextTarget);
+            }
+        }
+
+        if (nextTargetActivated) {
+            if (!isEndTrigger) {
+                targetValue.nextTargetUpdateCount = targetValue.updateCount;
+            }
+        }
+        
+        const nextTargetCompleteCount = nextTarget ? (tmodel.targetValues[nextTarget]?.completeCount ?? 0) : 0;
+        const caughtUp = isEndTrigger ? (targetValue.completeCount <= nextTargetCompleteCount) : false;
+
+        if (!nextTargetActivated && isCompleteMode) {
+            if (nextTarget && caughtUp && !fetchAction) {
+                TargetUtil.shouldActivateNextTarget(tmodel, nextTarget, levelUp, sideStep + 1, isImperative, "complete");
+            } else if (!nextTarget) {
+                const {originalTModel, originalTargetName} = target;
+                if (originalTModel && originalTargetName) {
+                    TargetUtil.shouldActivateNextTarget(originalTModel, originalTargetName, levelUp + 1, sideStep, isImperative, "complete");
+                }
+            }  
+        }
+
+        if (isCompleteMode) {
+            TargetUtil.cleanupTarget(tmodel, key);
+        }
+    }
+
+    static markPendingTargets(tmodel, key) {
+        (tmodel.pendingTargets ||= new Set()).add(key);
+    }
+
+    static clearPendingTarget(tmodel, key) {
+        const pending = tmodel.pendingTargets;
+
+        if (!pending) {
+            return;
+        }
+
+        pending.delete(key);
+
+        if (pending.size === 0) {
+            tmodel.pendingTargets = undefined;
+        }
+    }
+
+    static clearPendingTargetsForNextTarget(tmodel, nextTarget) {
+        const pending = tmodel.pendingTargets;
+
+        if (!pending) {
+            return;
+        }
+
+        for (const key of [...pending]) {
+            if (tmodel.targets[key]?.activateNextTarget === nextTarget) {
+                pending.delete(key);
+            }
+        }
+
+        if (pending.size === 0) {
+            tmodel.pendingTargets = undefined;
+        }
+    }   
+
+    static cleanupTarget(tmodel, key) {
+        if (tmodel.isTargetComplete(key) || !TargetUtil.isTargetFullyCompleted(tmodel, key)) {
+            return false;
+        }
+                
+        tmodel.setTargetComplete(key);
+        const target = tmodel.targets[key];
+       
+        if (typeof target?.onComplete === "function") {
+            target.onComplete.call(tmodel);
+            tmodel.setTargetMethodName(key, "onComplete");
+        }
+        
+        const fetchAction = target?.fetchAction;
+        
+        if (fetchAction && getLoader().isLoadingComplete(tmodel, key)) {
+            const index = tmodel.fetchActionTargetList.indexOf(key);
+            if (index >= 0) {
+                tmodel.fetchActionTargetList.splice(index, 1);
+            }           
+                
+            target.fetchAction = false;
+        } 
+        
+        TargetUtil.bubbleInvokerCompletion(tmodel, key);
+        
+        return true;
+    }
+    
+    static bubbleInvokerCompletion(tmodel, key, visited = new Set(), cleaned = new Set(), levelUp = 0) {
+        if (!tmodel || !key) {
+            return;
+        }
+
+        const sig = `${tmodel.oid}:${key}`;
+        if (visited.has(sig) || levelUp > 4) {
+            return;
+        }
+        
+        visited.add(sig);
+
+        const targetValue = tmodel.targetValues[key];
+        if (!targetValue) {
+            return;
+        }
+
+        const tryCleanupAndBubble = (m, t) => {
+            if (!m || !t) {
+                return;
+            }
+
+            const cSig = `${m.oid}:${t}`;
+            if (!cleaned.has(cSig)) {
+                cleaned.add(cSig);
+                TargetUtil.cleanupTarget(m, t);
+            }
+
+            TargetUtil.bubbleInvokerCompletion(m, t, visited, cleaned, levelUp + 1);
+        };
+
+        tryCleanupAndBubble(targetValue.originalTModel, targetValue.originalTargetName);
+
+        if (!tmodel.isTargetImperative(key)) {
+            tryCleanupAndBubble(targetValue.invokerTModel, targetValue.invokerTargetName);
+
+            tryCleanupAndBubble(tmodel.targets[key]?.originalTModel, tmodel.targets[key]?.originalTargetName);
+        }
+    }
+    
+    static activateTargetOnce(tmodel, nextTarget) {        
+        const nextTargetValue = (tmodel.targetValues[nextTarget] ||= TargetUtil.emptyValue());
+        const last = nextTargetValue.activationTime ?? 0;
+        if (last > 0 && last >= tmodel.getLastUpdate(nextTarget)) {
+            return false;
+        }
+
+        nextTargetValue.activationTime = tmodel.getLastUpdate(nextTarget) + 0.001;
+        tmodel.activateTarget(nextTarget);
+    }
+
+    static activateTarget(tmodel, key) {
+        tmodel.activateTarget(key);
+    }
+
+    static isTModelComplete(tmodel) {
+        if (!tmodel) {
+            return false;
+        }
+        const state = tmodel.state();
+        
+        return !(state.updatingTargetList?.length)
+            && !(state.activeTargetList?.length)
+            && !(state.activatedTargets?.length)
+            && !tmodel.hasAnimatingTargets()
+            && TargetUtil.isFetchingComplete(tmodel)
+            && !tmodel.hasAnimatingChildren()    
+            && !tmodel.hasUpdatingChildren()
+            && !tmodel.hasActiveChildren()
+            && !(state.lastChildrenUpdate?.deletions?.length)
+            && !(state.lastChildrenUpdate?.additions?.length)
+            && !tmodel.pausedBatch
+            && !getManager().needsReattach(tmodel);
+    }
+    
+    static isFetchingComplete(tmodel) {
+        const state = tmodel.state();
+
+        const list = state.fetchActionTargetList;
+        if (!list) {
+            return true;
+        }
+
+        for (const key of list) {
+            if (!getLoader().isLoadingSuccessful(tmodel, key)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+    static isTargetFullyCompleted(tmodel, key) {
+        let result = !tmodel.isTargetUpdating(key) && (tmodel.isTargetTreeComplete(key) === true);
+        
+        if (result && !tmodel.isTargetImperative(key)) {
+             result = !tmodel.hasUpdatingImperativeTargets(key);
+        }
+        
+        if (result && key.endsWith('$$')) {
+            result = TargetUtil.arePreviousTargetsComplete(tmodel, key) === true;
+        }
+
+        return result;
+    }
+       
+    static arePreviousTargetsComplete(tmodel, key) {
+        const keyIndex = tmodel.functionTargetNames.findIndex(name => key === name);
+
+        for (var i = keyIndex - 1; i >= 0; i--) {
+            var targetName = tmodel.functionTargetNames[i];
+            
+            if (tmodel.isTargetImperative(targetName)) {
+                continue;
+            }
+            
+            if (tmodel.activatedTargets.indexOf(targetName) >= 0) {
+                return "activated targets";
+            }
+                  
+            if (tmodel.hasUpdatingImperativeTargets(targetName)) {
+                return  tmodel.oid + "." + targetName + ": " + tmodel.getUpdatingImperativeTargets(targetName);
+            }
+            
+            if (tmodel.isTargetTreeComplete(targetName) !== true) {
+               //const activeChildrenList = [ ...TargetUtil.getActiveChildren(tmodel, tmodel.targets[targetName].completionScope).values() ];
+               //return  tmodel.oid + "." + targetName + " ==> " + tmodel.getTargetStatus(targetName) + ", " + tmodel.isTargetTreeComplete(targetName) + ":: " + activeChildrenList.map(t => t.oid + ':' + t.hasAnyUpdates()) + ", " + [ ...TargetUtil.getUpdatingChildren(tmodel, targetName).keys() ]; 
+               return false;
+            }         
+        }
+        return true;
+    }
+
+    static isTargetTreeComplete(tmodel, key) {
+        
+        const target = tmodel.targets[key];
+                
+        if (target) {
+            const targetType = typeof target.value;
+
+            if (TargetData.controlTargetMap[key]) {
+                return true;
+            }
+
+            if (!target.fetchAction && (targetType === 'string' || targetType === 'number' || targetType === 'boolean')) {
+                return true;
+            } 
+            
+            if (getManager().needsReattach(tmodel)) {
+                return "needs Reattach";
+            }
+            
+            if (tmodel.canHaveDom() && !tmodel.hasDom()) {
+                return "no dom";
+            }
+            
+            if (!tmodel.isTargetComplete(key) && !tmodel.isTargetDone(key)) {
+                return 'not done';
+            }
+            
+            if (target.childAction?.length > 0 && TargetUtil.getUpdatingChildren(tmodel, key, target.completionScope).size > 0) {         
+                return 'updating children';
+            }
+            
+            if (target.childAction?.length > 0 && TargetUtil.getActiveChildren(tmodel, target.completionScope).size > 0) {
+                return 'active children';
+            }
+            
+            if (target.childAction?.length > 0 && TargetUtil.areTargetChildrenComplete(target.childAction, target.completionScope) !== true) {
+                return 'incomplete children';
+            }
+            
+            if (target.fetchAction && !getLoader().isLoadingSuccessful(tmodel, key)) {
+                return 'incomplete loading';
+            }
+        }
+        
+        return true;        
+    }
+    
+    static areTargetChildrenComplete(children, completionScope = 'all') {
+        if (!children) {
+            return true;
+        }
+
+        for (const child of children) {
+            if (TargetUtil.shouldIgnoreChildForCompletion(child, completionScope)) {
+                continue;
+            }
+
+            if (child.exists() && !TargetUtil.isTModelComplete(child)) {
+                return child.oid;
+            }
+
+            if (child.hasChildren()) {
+                if (!TargetUtil.areTargetChildrenComplete(child.getChildren(), completionScope)) {
+                    return child.oid;
+                }
+            }
+        }
+    
+        return true;
+    }
+    
+    static getUpdatingChildren(tmodel, originalTargetName, completionScope = "all") {
+        const childrenMap = new Map(); 
+        
+        const children = [
+          ...(tmodel.updatingChildrenMap?.values() ?? []),
+          ...(tmodel.animatingChildrenMap?.values() ?? [])
+        ];
+                
+        children.forEach(child => {
+            if (TargetUtil.shouldIgnoreChildForCompletion(child, completionScope)) {
+                return;
+            }            
+            const updatingList = [
+              ...(child.updatingTargetList ?? []),
+              ...(child.animatingMap ? [...child.animatingMap.keys()] : [])
+            ];
+
+            for (const target of updatingList) {
+
+                if (child.targetValues[target]?.snapAnimation) {
+                    continue;
+                }
+
+                if (child.isTargetImperative(target)) {
+                    const imperativeOriginalTarget = child.targetValues[target]?.originalTargetName;
+                    if (imperativeOriginalTarget === originalTargetName) {
+                        childrenMap.set(child.oid, child);
+                    } else if (imperativeOriginalTarget) {
+
+                        const originalTModel = child.targetValues[target]?.originalTModel;
+
+                        if (originalTModel.targets[imperativeOriginalTarget]?.originalTargetName === originalTargetName) {                            
+                            childrenMap.set(child.oid, child);
+                        }
+                    }
+                } else if (child.targets[target]?.invokerTargetName === originalTargetName) {                         
+                    childrenMap.set(child.oid, child);
+                }
+            }
+        });
+
+        return childrenMap;
+    } 
+    
+    static getActiveChildren(tmodel, completionScope = 'all') {
+        const childrenMap = new Map(); 
+
+        const children = [ ...(tmodel.activeChildrenMap?.values() ?? []) ];
+                
+        children.forEach(child => {
+            if (TargetUtil.shouldIgnoreChildForCompletion(child, completionScope)) {
+                return;
+            }    
+            
+            if (child.activeTargetList.length) {
+                childrenMap.set(child.oid, child);
+            }
+        });
+        
+        return childrenMap;
+    }
+    
+    static shouldIgnoreChildForCompletion(child, completionScope) {
+        if (completionScope === "none") {
+            return true;
+        }
+
+        if (completionScope === "visible") {
+            return child.visibilityStatus && !child.isVisible();
+        }
+
+        return false;
+    }
+
+    static activateSingleTarget(tmodel, targetName) {
+        if (tmodel.targets[targetName] && tmodel.canTargetBeActivated(targetName)) {
+            if (tmodel.isTargetEnabled(targetName)) {
+                tmodel.activateTarget(targetName);
+            } else {
+                tmodel.addToActiveTargets(targetName);
+            }
+        }
+    }
+    
+    static markChildAction(parentTModel, parentTargetName, child) {
+        const target = parentTModel.targets[parentTargetName];
+
+        if (typeof target === 'object') {
+            if (!target['childAction']){
+                target['childAction'] = [child];
+            } else if (!target['childAction'].includes(child)) {
+                target['childAction'].push(child);
+            }    
+        }
+    }
+    
+    static markAddChild(parentTModel, parentTargetName, child) {        
+        const target = parentTModel.targets[parentTargetName];
+
+        if (typeof target === 'object') {
+            if (!target['addChildAction']){
+                target['addChildAction'] = [child];
+            } else if (!target['addChildAction'].includes(child)) {
+                target['addChildAction'].push(child);
+            }    
+        }
+    }
+    
+    static markFetchAction(tmodel) {
+        if (!tmodel) {
+            return;
+        }
+        
+        const currentTargetName = TargetUtil.currentTargetName;
+        const target = tmodel.targets[currentTargetName];
+
+        if (typeof target === 'object') {
+            target['fetchAction'] = true;
+
+            if (!tmodel.fetchActionTargetList.includes(currentTargetName)) {
+                tmodel.fetchActionTargetList.push(currentTargetName);                
+            }
+        }        
+    }
+
+    static wrapTarget(tmodel, target, key) {      
+        if (!TargetData.controlTargetMap[key]) {
+                tmodel.targets[key] = { 
+                    value: target,
+                    originalTargetName: TargetUtil.currentTargetName,
+                    originalTModel: TargetUtil.currentTModel
+                };
+                target = tmodel.targets[key];
+        } 
+        
+        return target;
+    }
+    
+    static resetBeforeDeletion(tmodel) {
+        tmodel.updatingTargetList.length = 0;
+        tmodel.activeTargetList.length = 0;
+        tmodel.animatingMap?.clear();    
+        tmodel.clearUpdatingChildren();
+        tmodel.clearActiveChildren();
+        tmodel.clearAnimatingChildren();
+        
+        getLocationManager().domIslandSet.delete(tmodel);
+        
+        if (App.tmodelIdMap[tmodel.oid] === tmodel) {
+            delete App.tmodelIdMap[tmodel.oid];
+        }
+    } 
+
+    static getOriginalNames(tmodel, key) {
+        let originalTModel, originalTargetName;
+        
+        if (tmodel.isTargetImperative(key)) {
+            originalTModel = tmodel.targetValues[key]?.originalTModel;
+            originalTargetName = tmodel.targetValues[key]?.originalTargetName;     
+        } else {
+            originalTModel = tmodel.targets[key]?.originalTModel;
+            originalTargetName = tmodel.targets[key]?.originalTargetName;
+        }
+        
+        return { originalTModel, originalTargetName };
+    }
+    
+    static resetTargetState(tmodel, targetName, visited = new Set()) {
+        if (!tmodel || !targetName) {
+            return;
+        }
+        
+        TargetUtil.resetSingleTargetState(tmodel, targetName);
+
+        const target = tmodel.targets[targetName];
+
+        const nextTarget = target?.activateNextTarget;
+
+        const nextTargetDef = tmodel.targets[nextTarget];
+
+        if (!nextTargetDef || (!nextTarget.endsWith('$') && nextTargetDef.active === false)) {
+            return;
+        }
+        
+        TargetUtil.resetTargetsBetween(tmodel, targetName, nextTarget, visited);
+
+        TargetUtil.resetTargetPipelineState(tmodel, nextTarget, visited);
+    }
+
+    static resetTargetPipelineState(tmodel, targetName, visited = new Set()) {
+        if (!tmodel || !targetName) {
+            return;
+        }
+
+        const target = tmodel.targets[targetName];
+
+        TargetUtil.resetSingleTargetState(tmodel, targetName);
+
+        if (target.childAction?.length) {
+            target.childAction.forEach(child => {
+                if (child) {
+                    TargetUtil.resetTargetChildState(child, visited);
+                }
+            });
+        }
+
+        if (target.addChildAction?.length) {
+            target.addChildAction.forEach(child => {
+                if (child) {
+                    TargetUtil.resetTargetChildState(child, visited);
+                }
+            });
+        }
+
+        const nextTarget = target?.activateNextTarget;
+        
+        if (!nextTarget) {
+            return;
+        }
+
+        const nextTargetDef = tmodel.targets[nextTarget];
+
+        if (!nextTargetDef || (!nextTarget.endsWith('$') && nextTargetDef.active === false)) {
+            return;
+        }
+        
+        TargetUtil.resetTargetsBetween(tmodel, targetName, nextTarget, visited);
+        TargetUtil.resetTargetPipelineState(tmodel, nextTarget, visited);
+    }
+    
+    static resetTargetsBetween(tmodel, fromTarget, toTarget, visited) {
+        const names = tmodel.functionTargetNames;
+        const fromIndex = names.indexOf(fromTarget);
+        const toIndex = names.indexOf(toTarget);
+        
+        if (fromIndex < 0 || toIndex < 0 || toIndex <= fromIndex) {
+            return;
+        }
+
+        for (let i = fromIndex + 1; i < toIndex; i++) {
+            const key = names[i];
+
+            TargetUtil.resetSingleTargetState(tmodel, key);
+
+            const target = tmodel.targets[key];
+
+            if (target?.childAction?.length) {
+                target.childAction.forEach(child => {
+                    if (child) {
+                        TargetUtil.resetTargetChildState(child, visited);
+                    }
+                });
+            }
+
+            if (target?.addChildAction?.length) {
+                target.addChildAction.forEach(child => {
+                    if (child) {
+                        TargetUtil.resetTargetChildState(child, visited);
+                    }
+                });
+            }
+        }
+    }
+    
+    static resetTargetChildState(tmodel, visited) {
+        const sig = `${tmodel.oid}`;
+        
+        if (visited.has(sig)) {
+            return;
+        }
+        
+        visited.add(sig);
+        
+        const names = Object.keys(tmodel.targetValues);
+        
+        for (let i = 0; i < names.length; i++) {
+            const key = names[i];
+            
+            const target = tmodel.targets[key];
+            
+            TargetUtil.resetSingleTargetState(tmodel, key);
+
+            if (target?.childAction?.length) {
+                target.childAction.forEach(child => {
+                    if (child) {
+                        TargetUtil.resetTargetChildState(child, visited);
+                    }
+                });
+                target.childAction = [];
+            }
+
+            if (target?.addChildAction?.length) {
+                target.addChildAction.forEach(child => {
+                    if (child) {
+                        TargetUtil.resetTargetChildState(child, visited);
+                    }
+                });
+                target.addChildAction = [];
+            }  
+        }
+    }
+    
+    static resetSingleTargetState(tmodel, key) {
+        const targetValue = tmodel.targetValues[key];
+
+        if (targetValue) {
+            targetValue.completeCount = 0;
+            targetValue.triggeredByCompleteCount = 0;
+            targetValue.resetFlag = true;
+            targetValue.nextTargetUpdateCount = 0;
+            targetValue.status = '';
+        }
+
+        tmodel.cancelAnimation();
+        tmodel.activatedTargets.length = 0;
+        tmodel.removeFromActiveTargets(key);
+        tmodel.removeFromAnimatingMap(key);
+        tmodel.removeFromUpdatingTargets(key);
+        TargetUtil.clearPendingTarget(tmodel, key);
+    }
+    
+    static removeChildFromTargetActions(parent, child) {
+        if (!parent || !child) {
+            return;
+        }
+
+        for (const target of Object.values(parent.targets)) {
+            if (target.childAction?.length) {
+                target.childAction = target.childAction.filter(c => c !== child);
+            }
+
+            if (target.addChildAction?.length) {
+                target.addChildAction = target.addChildAction.filter(c => c !== child);
+            }
+        }
+    }
+}
+
+export { TargetUtil };
